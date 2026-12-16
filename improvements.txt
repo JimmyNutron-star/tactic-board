@@ -1,0 +1,1325 @@
+# 📘 Tactical Pitch Pro — Full Feature Improvement Plan (All Groups)
+
+> **Purpose of this document:** A complete, implementation-ready specification of every planned improvement to Tactical Pitch Pro, organised into five groups. It covers *what* will change, *why*, *how* it behaves, *what it touches* in the current codebase, *edge cases*, and *acceptance criteria*. No code is included.
+
+---
+
+## 0. Guiding principles (apply to all groups)
+
+1. **No data-model regressions.** Existing `state.home` / `state.away` structure (`base, ip, oop, trans, phase, morph, pos{BASE,IP,OOP,TRANS}`) and `state.ui` remain the source of truth. New features layer on top (visual transforms, extra UI, derived caches) rather than rewriting the model.
+2. **Existing interactions always keep working:** drag players/ball/handles, draw lines, bend lines, phase switching, morph, matchup presets, mirror, reset phase, reset all, team visibility, ball hide/center, undo/redo, save/load.
+3. **Persistence stays compatible.** Any new persisted data must be additive and versioned. Storage key bumps only when the payload shape changes; older keys remain readable/migratable.
+4. **Reduced motion respected.** Every animation, tween, pulse, and auto-play has an instant fallback when `prefers-reduced-motion: reduce` is active.
+5. **Idle efficiency.** The animation loop (RAF) only runs while something is animating. At rest, the app must be event-driven as today.
+6. **Pointer accuracy.** Hit-testing always matches what is visually drawn, even mid-animation.
+7. **Scope clarity.** Each group is shippable and testable independently. No feature in a later group is required for an earlier one to work.
+8. **No new external dependencies.** Everything remains a single self-contained HTML file.
+
+---
+
+## 1. Group 1 — Motion & Feel
+
+**Theme:** Make the app feel alive without changing what it *does*.
+**Net new UI:** One small button per morph slider (▶/⏸). Everything else is behaviour.
+
+### 1.1 Smooth player tweening
+
+**Goal:** Phase switches, morph moves, formation loads and resets glide to new positions instead of snapping.
+
+**Detailed behaviour**
+- When a team's displayed shape changes, each player's *rendered* position interpolates from its previous screen position to the new one.
+- Default duration: **380 ms**, ease-out cubic (`1 - (1-t)³`).
+- Phase switching animates the whole team simultaneously.
+- Morph slider drag uses a short ~120 ms interpolation so fast pointer moves feel fluid but never laggy.
+- The morph tween uses the *current visual position* as its start, so rapid slider motion never pops.
+- The ball is **not** tweened.
+- Dragging a token is **not** tweened — 1:1 with the pointer (Group 1.2 adds spring lag).
+- Reduced motion: duration becomes 0 (instant).
+
+**Implementation approach**
+- Introduce a central animation scheduler (`rafLoop`) that only runs while active tweens exist.
+- Each player gets a lightweight visual wrapper: `{ dataX, dataY, viewX, viewY, tweenFrom, tweenTo, tweenStart, tweenDur }`.
+- `playersOf(team)` remains pure (returns data positions). A new render-time step projects `dataX/Y` into `viewX/Y` via the tween state.
+- Hit-testing uses `viewX/Y` so clicks target what is drawn.
+- On phase change / formation apply / reset / mirror / morph change, compute new data positions, then start tweens from current `viewX/Y` → new data.
+
+**Edge cases**
+- Player count mismatch between old/new shape → matched indices tween; unmatched tokens use fade-in/out (see 1.5).
+- Switching phases mid-tween: retarget from current visual position (never snap).
+- Undo/redo mid-tween: retarget toward the restored snapshot.
+- Dragging a token during its tween: cancel that token's tween, hand control to the pointer.
+
+**Acceptance criteria**
+- After any phase change, tokens end at exactly the same pixels as instant mode.
+- No visual pop when retargeting mid-tween.
+- Idle CPU is zero (no RAF running after tweens finish).
+- `prefers-reduced-motion` disables all tweening.
+
+---
+
+### 1.2 Drag physics
+
+**Goal:** Dragging should feel physical and satisfying, not stiff.
+
+**Detailed behaviour**
+- **Spring lag:** the token's rendered position trails the pointer by ~40–60 ms using a light spring (stiffness ≈ 0.35, damping ≈ 0.7). The pointer never "loses" the token; it catches up smoothly.
+- **Lift while dragging:**
+  - Scale up to **1.12×**.
+  - Stronger drop shadow (offset 3px, blur 8px).
+  - Brightness +10% on the fill.
+- **Release settle:** small bounce (~3 px overshoot) before settling at the pointer's release position.
+- **Tap vs drag threshold:** moving the pointer < 3 px does not move the token (so click-to-select/tap doesn't jitter).
+- **Ball and line handles** get the same spring treatment.
+- **Bounds clamp** applied to the *target* position (same clamp as today: 0..1).
+
+**Implementation approach**
+- Drag handlers stop writing directly to `pos`. Instead they update a `dragTarget` (target data position).
+- A physics integrator per frame updates `viewX/Y` toward the target.
+- On pointerup, final `viewX/Y` is written to `pos`, then `pushSnap()` (same as today).
+- Existing `attachMove` / `detachMove` structure is reused; only the body of `onDragMove` / `onDragUp` changes.
+
+**Edge cases**
+- Dragging during a tween: cancel that token's tween on pointerdown and take over.
+- Spring must never push a token outside the pitch (clamp target, not view).
+- Touch drags share the same spring behaviour (touch threshold slightly larger, ~6 px).
+- If the pointer leaves the window and releases outside, treat as pointerup at last known position.
+
+**Acceptance criteria**
+- No visible lag when dragging slowly.
+- Token never renders outside the pitch.
+- Final data position matches the release point.
+- Undo still restores the exact previous position.
+
+---
+
+### 1.3 Hover state
+
+**Goal:** Make everything look obviously interactive *before* the user touches it.
+
+**Detailed behaviour**
+- **Hovering a player:** lift to 1.05× scale, soft glow ring in the team's accent colour (Home green / Away orange), cursor `grab`.
+- **Hovering the ball:** same lift + yellow glow, cursor `grab`.
+- **Hovering a line midpoint handle:** handle grows 4px → 6px, glow, cursor `pointer`.
+- **Hovering the pitch:** the center phase pill highlights which *half* the pointer is in (Home half / Away half) to hint at team regions.
+- **Hovering a formation input:** the matching phase button in the phase row highlights (so you know which phase you're editing).
+- **Hovering a settings button:** small brightness bump (already partly via CSS `:hover`, but the canvas-side hover also reflects it — optional microhighlight of the corresponding overlay toggle).
+- **Hover is visual only.** No state mutation.
+- **Touch devices:** no hover; tap still drags.
+
+**Implementation approach**
+- Extend the existing `mousemove` listener on the canvas to compute a `hover` target:
+  - First check handles (`hitTestHandle`).
+  - Then players/ball (`hitTest`).
+  - Otherwise nothing.
+- Store `state.ui.hover = { kind, team, index }` (or null).
+- Render reads `state.ui.hover` and draws the glow/lift for that target.
+- `mouseleave` clears hover.
+- Formation input focus/hover events toggle a class on the corresponding phase button.
+
+**Edge cases**
+- Hover during drag: suppress hover (drag wins).
+- Hover while a tween is running: hover uses `viewX/Y` so the cursor targets the visual position.
+- Hidden team: hovering its region does nothing (its tokens aren't drawn).
+- Morph preview (mid-morph): hovering a moving token still works.
+
+**Acceptance criteria**
+- Hover feedback appears within one frame.
+- No hover state stuck after pointer leaves the window.
+- Hover does not interfere with drag start.
+
+---
+
+### 1.4 Morph playback
+
+**Goal:** One-click looping animation between IP and OOP so users can *watch* a shape transition like a looping clip.
+
+**Detailed behaviour**
+- A small **▶ Play / ⏸ Pause** button is added next to each team's morph slider.
+- Pressing **▶** starts a loop: morph value oscillates **0 → 100 → 0** with ease-in-out, ~2.4 s per half-cycle (≈ 4.8 s full cycle).
+- Pressing **⏸** stops at the current value.
+- Dragging the slider during playback pauses playback at the dragged value.
+- Switching to BASE or TRANS stops playback.
+- If either endpoint is unset, playback uses **BASE** as the fallback endpoint for that side and the pill shows a subtle hint (e.g. `IP ↔ OOP (BASE fallback)`).
+- Button label flips between ▶ and ⏸ to reflect state.
+- Playback is a **preview** — it does **not** push undo snapshots. On pause, the current morph value becomes the editable value.
+- Save/load: playback always stops on save/load (not persisted).
+
+**Implementation approach**
+- Add one `<button>` next to each morph slider (Phase 1 UI change).
+- A shared playback state: `state.ui.playback = { home: { playing, dir, t }, away: { ... } }`.
+- The RAF loop (from 1.1) drives the morph value while playing.
+- Slider `input` event sets `playing = false` before applying the new value.
+- Save function ignores playback state; load resets it to `playing = false`.
+
+**Edge cases**
+- Playing both teams at once: independent loops.
+- Playing while a tween from a phase switch is still running: tween finishes first (or the playback starts from the current visual position — pick one; recommend: playback starts from current view, tweening naturally).
+- `prefers-reduced-motion`: play button is still available but playback instantly snaps 0↔100 (or we hide the button entirely — recommend: keep it, but state transitions are instant so it looks like a slow flip rather than a smooth loop).
+- Very fast morph cycling must not fight the slider's own interaction.
+
+**Acceptance criteria**
+- Loop is smooth (no visible stepping).
+- Pressing pause stops in the same frame.
+- Slider drag always wins over playback.
+- No snapshot spam in undo history.
+
+---
+
+### 1.5 Soft appear / disappear
+
+**Goal:** Loading, clearing, hiding, and showing teams should feel intentional instead of abrupt.
+
+**Detailed behaviour**
+- **Formation applied:** old tokens fade + scale down (1 → 0.7) over ~180 ms; new tokens fade + scale up (0.7 → 1) over ~220 ms with a **30 ms stagger** per player.
+- **Formation cleared:** fade out over ~160 ms.
+- **Team hidden (👁):** fade the whole team out over ~180 ms.
+- **Team shown:** fade in over ~200 ms with the stagger.
+- **Phase switch with same player count:** pure tween (1.1), no fade.
+- **Reset All:** everything fades quickly (~120 ms) then clears.
+- **Reduced motion:** instant.
+
+**Implementation approach**
+- Each visual player wrapper gets `opacity` and `scale` fields.
+- A small per-player fade tween (like 1.1's tween) drives them.
+- The visual layer can keep players around briefly after they're removed from `pos` so they can fade out. A new array `fadingOut` holds them for the fade duration.
+- Stagger index = player index in the formation.
+
+**Edge cases**
+- Rapid formation changes: any player already fading is snapped to its current fade state before starting a new fade.
+- Hidden team then formation applied: fade-in doesn't fire while hidden; apply directly.
+- Player count grows: extra players scale in; count shrinks: extras fade out.
+- Reset All while a fade is running: accelerate to finish instantly.
+
+**Acceptance criteria**
+- No orphaned tokens left visible after fades.
+- Stagger looks like a ripple (not a wave that runs off-screen).
+- Undo/redo during fades still lands on the right final state.
+
+---
+
+### 1.6 Ball trail
+
+**Goal:** Give the ball's recent motion a fading path, useful for showing a dribble or pass.
+
+**Detailed behaviour**
+- While the ball is being dragged, a **fading polyline trail** is drawn behind it.
+- Stores last ~180 ms of positions (ring buffer, ~30 samples max).
+- Rendered as a tapering stroke (thick near ball → thin near tail, opacity 0.5 → 0) in the ball's yellow.
+- On release, the trail **fades out** over ~400 ms, then clears.
+- If **Hide ball** is active, no trail is drawn or recorded.
+- Trail is visual only — never saved, never affects undo.
+
+**Implementation approach**
+- Ball drag handler pushes `(x, y, t)` samples into `state.ui.trail`.
+- Render draws the polyline while `state.ui.trail.length > 0`.
+- After release, a fade-out tween reduces overall opacity to 0 and then empties the buffer.
+- Reduced motion: instant clear on release (still shows trail while dragging? yes, but no fade).
+
+**Edge cases**
+- Dragging the ball in a very small circle: trail stays concise (radius-limited by opacity).
+- Hiding the ball mid-trail: trail cleared.
+- Switching phases mid-trail: trail persists (it's a screen-space effect).
+- Reset All: trail cleared.
+
+**Acceptance criteria**
+- Trail appears only while dragging + for a brief fade after.
+- Trail colour and thickness visually match the ball.
+- No memory leak (buffer capped).
+- Not persisted between saves/loads.
+
+---
+
+### 1.7 Cross-cutting rules for Group 1
+
+- No changes to the persisted payload beyond adding a few optional booleans (e.g. playback state not persisted; trail not persisted).
+- Undo/redo still operates on data snapshots and works identically.
+- Save/load unchanged.
+- Animations are all opt-out under reduced motion.
+- Idle CPU stays near zero.
+
+### 1.8 Implementation order (recommended)
+
+1. **Animation loop foundation** (RAF scheduler + `tween` primitive) — used by 1.1, 1.4, 1.5, 1.6.
+2. **Hover states (1.3)** — validates the render loop and is a cheap win.
+3. **Smooth tweening (1.1)** — biggest payoff; reuses loop.
+4. **Drag physics (1.2)** — layered onto drag handlers.
+5. **Soft appear/disappear (1.5)** — extends tween to opacity/scale.
+6. **Ball trail (1.6)** — small, self-contained.
+7. **Morph playback (1.4)** — last, drives morph value via loop.
+
+### 1.9 Testing checklist (Group 1)
+
+- [ ] Tween lands on exact final pixels (pixel diff = 0 vs instant mode).
+- [ ] Drag during tween: no jumps, no drift.
+- [ ] Hover clears cleanly on pointer leave and phase change.
+- [ ] Playback pauses when the slider is dragged.
+- [ ] Fade-in/out never leaves orphan tokens.
+- [ ] Ball trail clears on release and on ball hide.
+- [ ] Undo/redo during animations is correct.
+- [ ] Save/reload reproduces the tactical state (visual motion ignored).
+- [ ] Reduced-motion has no visual regressions.
+- [ ] RAF is idle at rest.
+- [ ] All existing interactions unchanged.
+
+---
+
+## 2. Group 2 — Direct Manipulation
+
+**Theme:** Make the pitch feel like a physical board you can arrange with your hands.
+**Net new UI:** A small context menu, a snap toggle indicator, additional arrow handles. No new panels.
+
+### 2.1 Multi-select & group drag
+
+**Goal:** Select several players at once and move them together, preserving relative spacing.
+
+**Detailed behaviour**
+- **Selection methods:**
+  - **Shift + click** a player to add/remove it from the selection.
+  - **Box-select:** hold Shift and drag on empty pitch to draw a rectangle; players whose centres fall inside become selected.
+  - **Click empty space** clears selection.
+  - **Ctrl/Cmd + A** selects all visible players of the currently-hovered team (or both teams if hovering the pitch's neutral area).
+- **Selected visual:** a thin accent outline ring + slight lift (1.03×) on each selected token.
+- **Dragging:** grabbing any selected token moves the entire selection rigidly by the same delta, keeping relative spacing.
+- **Release:** commit one snapshot for the whole group.
+- **Phase change:** selection is cleared automatically (phases may have different player counts).
+- **Selection is not persisted** in save/load.
+
+**Implementation approach**
+- `state.ui.selection = Set<"home:idx" | "away:idx">`.
+- `hitTest` extended to check if pointer is inside selection bounds or on an empty area (for box-select).
+- A separate box-select mode triggered by Shift + pointerdown on empty pitch.
+- `onDragMove` for a group drag applies `dx, dy` deltas to all selected players' `dataX/dataY`.
+- Render draws selection rings + box outline while dragging.
+
+**Edge cases**
+- Selected players that no longer exist after a phase change: pruned from selection.
+- Box-select under reduced motion: still works (box outline visible, no animations).
+- Dragging a selection with one member at bounds: all members clamp individually, breaking rigid spacing — this is acceptable (alternative: clamp the group delta, keeping spacing but stopping all members at the first boundary hit — recommend this).
+- Multi-team selection: allowed (Home + Away in the same selection).
+
+**Acceptance criteria**
+- Group drag preserves relative spacing.
+- Box-select starts only when Shift is held and no token is under the pointer.
+- Selection clears on phase change, reset, load.
+- Undo restores the exact pre-group-drag positions.
+
+---
+
+### 2.2 Snap-to-line / grid snap
+
+**Goal:** Align players precisely to lines and to each other, with visible magnet feedback.
+
+**Detailed behaviour**
+- **While dragging** (single or group):
+  - If the dragged token's **y** is within ~1.2% of another player's y (on the same team) → snap to that y, and show a faint horizontal guide line through both.
+  - If the dragged token's **x** is within ~1.2% of the current defensive-line marker (x = 0.25 Home / 0.75 Away) → snap to that x, show a faint vertical guide.
+  - If the dragged token is within ~1% of the pitch's centreline (x = 0.5) → snap to the centreline.
+  - Otherwise, snap to a **grid of 0.5-unit cells** only when **Alt/Option** is held (opt-in grid snap).
+- **Snap indicator:** thin dashed line (30% opacity) through the snapped axis.
+- **Disable snap:** hold `Ctrl/Cmd` while dragging.
+- **Snap strength:** ~90% pull (a "soft magnet", not a hard lock — you can drag past it).
+- **Group drag:** snap applies to the *primary* dragged token; other tokens follow rigidly (no independent snapping).
+
+**Implementation approach**
+- In `onDragMove`, before writing to `dataX/Y`, compute a `snapped = { x, y, guideX, guideY }`.
+- Compare against: other players on the same team, defensive-line x values, pitch centre.
+- Render guide lines if `guideX` or `guideY` is set.
+- Store `state.ui.snapGuides = { x, y }` for rendering this frame.
+
+**Edge cases**
+- Two players very close in y: snap to the nearest, not the one picked first.
+- Dragging a player whose y is exactly between two others: pick the closest.
+- Reduced motion: snap guides still appear (they're not animations).
+- Snap to grid while shift-selecting: grid snap and multi-select can coexist; grid snap applies to the pointer, group follows.
+
+**Acceptance criteria**
+- Guide lines appear/disappear within one frame.
+- Ctrl disables snapping.
+- Final positions after release are at the snapped values (not the unsnapped pointer).
+- No phantom snaps to unrelated players (only visible/active team players).
+
+---
+
+### 2.3 Rotate & scale arrows
+
+**Goal:** Lines become fully editable geometry: bend, stretch, rotate.
+
+**Detailed behaviour**
+- Every curved line (pressing trigger or passing line) gains:
+  - **Start handle** (small circle at P0).
+  - **End handle** (small circle at P2).
+  - **Midpoint handle** (existing, controls curve bend).
+- Dragging **start** or **end** moves that endpoint freely within pitch bounds.
+- Dragging **midpoint** bends the curve (existing behaviour).
+- **Double-click** on the line body resets its bend to the auto-curve default.
+- **Shift + drag endpoint:** rotates around the midpoint (keeping length constant).
+- **Alt + drag endpoint:** scales the line uniformly (keeping direction).
+- Handles are visible on **hover** of a line and always visible while a line is being edited.
+
+**Implementation approach**
+- Extend `hitTestHandle` to also check P0 and P2 handles.
+- Handles are drawn at P0/P2 whenever the line is hovered or selected.
+- A "selected line" concept in `state.ui.selectedLine = { kind, index }` (only one line at a time).
+- Double-click handler on the canvas checks `hitTest` on the line body (point-to-curve distance).
+- Undo snapshots include the moved endpoints (they're part of the line's stored geometry).
+
+**Edge cases**
+- Dragging an endpoint while the curve midpoint is off-screen: still works.
+- Overlapping lines: hit-test picks the top-most (drawn last).
+- Reducing line length below a minimum: clamp length so the arrowhead stays visible.
+- Reduced motion: endpoints drag with the same spring physics as 1.2 (acceptable under reduced motion since it's interaction, not animation — but respect if you want; recommend: spring only when not reduced).
+
+**Acceptance criteria**
+- Double-click always restores the auto-curve default.
+- Endpoints cannot leave the pitch.
+- Undo restores all three control points.
+- Handles are only drawn for the hovered/selected line (no clutter).
+
+---
+
+### 2.4 Arrow end-cap cycling
+
+**Goal:** Lines communicate intent (pass, run, block) via their end style.
+
+**Detailed behaviour**
+- Each line has an `endStyle` attribute, cycled by **clicking the line body** (single click on a hovered line):
+  - **arrow** (default) — directional arrow at P2
+  - **double-arrow** — arrows at both P0 and P2
+  - **run-line** — plain line with a small dash at P2 (running without ball)
+  - **blocked-line** — T-bar at P2 (defensive block)
+- End-cap change is undoable.
+- Persisted in save/load (additive field on each line object).
+- Old saves without `endStyle` default to `arrow`.
+
+**Implementation approach**
+- Extend the line object: `{ x1, y1, x2, y2, cx, cy, endStyle }`.
+- Click handler: if `hitTestLine` (not on a handle, not on a player/ball), cycle `endStyle` and `pushSnap()`.
+- Render switch based on `endStyle`.
+
+**Edge cases**
+- Clicking very close to a handle: handles take precedence (no accidental cycle).
+- Multiple overlapping lines: nearest one gets the click.
+- Reduced motion: no animation for the cycle (it's a state change).
+
+**Acceptance criteria**
+- Four end styles render visibly distinct.
+- Undo restores the previous end style.
+- Save/load preserves the end style.
+
+---
+
+### 2.5 Right-click context menu
+
+**Goal:** Fast access to per-token actions without cluttering the toolbar.
+
+**Detailed behaviour**
+- **Right-clicking a player** opens a small popup menu anchored near the pointer:
+  - **Rename role** → inline text input pre-filled with the current role (`GK`, `CB`, `CAM`…). Enter commits, Esc cancels.
+  - **Delete** → removes that player from the current phase's array (this reduces the player count below 11 until the formation is reapplied or manually restored via undo).
+  - **Duplicate** → clones the player near the original (offset +0.03 x, +0.03 y) with the same role, appended to the current phase.
+  - **Set as ball carrier** → moves the ball to that player's position and marks them as carrier (see 2.6).
+  - **Mirror y** → mirrors this player's y within the pitch.
+- **Right-clicking the ball** → `Center ball` and `Hide ball` options.
+- **Right-clicking a line** → `Delete line`, `Reset curve`, and end-style submenu.
+- **Right-clicking empty pitch** → `Clear selection`, `Reset phase`, `Toggle zones`, `Toggle defensive line`.
+- Menu closes on any click outside, Esc, or action.
+- Menu placement auto-flips if it would go off-screen.
+- **Undo** covers every action from the menu.
+
+**Implementation approach**
+- A single absolutely-positioned menu element with dynamic contents (built in JS from a small config object).
+- On `contextmenu` event on the canvas, run `hitTest` to determine target, build menu entries, position near pointer (clamped to viewport).
+- Prevent the browser's default context menu on the canvas only.
+- Menu action handlers call existing APIs (`setPhaseForm`, `pushSnap`, `state.ui.ball = ...`, etc.).
+
+**Edge cases**
+- Right-click during drag: ignore (let the drag finish).
+- Right-click on a hidden team region: no menu (nothing to target).
+- Menu open while phase changes: menu closes (target no longer valid).
+- Touch long-press: optionally map to context menu (optional, not required).
+- Deleting the last player: allowed (formation can be empty; BASE fallback still works).
+- Duplicate on a team whose current phase is unset (fallback to BASE): duplicate into BASE (the array actually being displayed).
+
+**Acceptance criteria**
+- Menu appears at pointer with correct items for the target.
+- All menu actions are undoable.
+- No interference with existing click/drag.
+
+---
+
+### 2.6 Ball carrier highlight
+
+**Goal:** Visually mark who has the ball, so passes and pressing make sense contextually.
+
+**Detailed behaviour**
+- A player can be marked as **ball carrier** (via right-click menu, or automatically when the ball is dropped onto them).
+- Ball carrier visual:
+  - Their ring becomes a pulsing double-ring (subtle, ~1.2 s cycle).
+  - A short connecting line from the carrier to the ball (if the ball is offset), drawn faintly.
+  - Their role label gets a small dot prefix.
+- **Auto-attach:** dropping the ball within ~1.5% of a player's position snaps the ball to their feet and designates them as carrier.
+- **Auto-clear:** if the ball is dragged away from the carrier (beyond ~3% distance), the carrier designation clears.
+- Switching phase preserves the carrier if that player (by index) exists in the new phase's array; otherwise carrier clears.
+- Carrier is persisted in save/load.
+- Carrier is cleared by Reset All and Reset Phase.
+
+**Implementation approach**
+- Add `state.ui.carrier = { team, index } | null` (or, better, persisted per team: `state.home.carrier = index | null`).
+- On ball release, check proximity to nearest player; if within threshold, snap ball and set carrier.
+- Render draws the pulse ring using a time-based sinusoid (paused under reduced motion → static double-ring).
+
+**Edge cases**
+- Carrier deleted via context menu: carrier cleared.
+- Carrier's team hidden: carrier ring hidden but state preserved.
+- Both teams can't have a carrier at once? Allow both (each team's carrier is independent) — this is useful for tactics.
+- Auto-clear must not fire while the ball is being dragged near the carrier (hysteresis).
+
+**Acceptance criteria**
+- Dropping the ball on a player snaps it to their feet and marks them.
+- Dragging the ball away clears the marker.
+- Undo restores the carrier state.
+- Save/load preserves carrier.
+
+---
+
+### 2.7 Cross-cutting rules for Group 2
+
+- New persisted fields: line `endStyle`, per-team `carrier`. Both additive and optional.
+- Storage key bumps to `v7` with migration from `v6` (missing fields get defaults: `endStyle: 'arrow'`, `carrier: null`).
+- All new interactions participate in undo/redo.
+- Selection is transient (never persisted).
+- Reduced motion affects only animated parts (pulse, spring); non-animated interactions behave identically.
+
+### 2.8 Implementation order (recommended)
+
+1. **Ball carrier (2.6)** — small, self-contained, immediately useful.
+2. **Arrow end-cap cycling (2.4)** — cheap, additive field.
+3. **Rotate & scale arrows (2.3)** — handle framework that 2.4 relies on visually.
+4. **Snap-to-line / grid snap (2.2)** — used by drag and box-select.
+5. **Multi-select & group drag (2.1)** — the heaviest item; benefits from 2.2.
+6. **Right-click context menu (2.5)** — orchestrates the others; do it last so all targets exist.
+
+### 2.9 Testing checklist (Group 2)
+
+- [ ] Group drag preserves relative spacing and clamps correctly at bounds.
+- [ ] Box-select only triggers with Shift on empty pitch.
+- [ ] Snap guides appear when close to a snap target; Ctrl disables.
+- [ ] Endpoint drags respect pitch bounds and min length.
+- [ ] Double-click line resets its curve.
+- [ ] End-cap cycling is visible and undoable.
+- [ ] Context menu items match the right-clicked target.
+- [ ] Delete / duplicate correctly update player count and snapshot.
+- [ ] Ball carrier auto-attaches, auto-clears, persists, undoes.
+- [ ] Save/load from a v6 save migrates cleanly to v7.
+- [ ] All Group 1 animations still behave.
+
+---
+
+## 3. Group 3 — Live Simulation
+
+**Theme:** Make the board *demonstrate* tactics, not just display them.
+**Net new UI:** Small play buttons for triggers/passes (within the existing Draw group). No new panels.
+
+### 3.1 Morph auto-interpolate on phase click
+
+**Goal:** Clicking a phase button animates the transition from the previous shape to the new shape, so phase changes read as a real change of shape (not a redraw).
+
+**Detailed behaviour**
+- Clicking IP/OOP/TRANS from BASE (or any phase → any phase) automatically triggers a tween (Group 1.1) over the standard 380 ms.
+- If the target phase is unset (fallback to Base), the tween goes from current position → Base (and the pill reflects this).
+- If the previous phase and new phase have identical coordinates (rare), no tween (nothing to animate).
+- Clicking the *already-active* phase button does nothing.
+- Rapid clicks queue only the latest target (previous tweens are retargeted).
+
+**Implementation approach**
+- Phase switch handler already calls `render()`. The tween layer (1.1) compares `viewX/Y` (current) to the new data positions and animates them.
+- No new state required beyond what 1.1 introduced.
+
+**Edge cases**
+- Phase switch while the morph slider is mid-drag: phase button click pauses morph, then animates.
+- Phase switch during playback: playback stops, then animates.
+- Reduced motion: instant (same as today).
+
+**Acceptance criteria**
+- Every phase button triggers an animation when the shape changes.
+- No duplicate snapshots pushed for the same phase.
+- The pill updates at the start of the animation (not at the end).
+
+---
+
+### 3.2 Ball carrier + pass animation
+
+**Goal:** Demonstrate a pass from a chosen player to a target player, with the ball travelling along a curved arc.
+
+**Detailed behaviour**
+- A new **▶ Pass** mode in the Draw group (a small button next to the passing-line tool).
+- **Flow:**
+  1. User clicks **▶ Pass** → mode active (cursor changes).
+  2. User clicks a **source** player (preferably the ball carrier, or any player).
+  3. User clicks a **target** player.
+  4. The ball travels from source to target along a **curved arc** (deterministic bend, or follow an existing passing line between them if one exists).
+  5. During the animation, a **passing-line arrow** is drawn dynamically along the arc as the ball moves.
+  6. On arrival: the ball snaps to the target, the target becomes the **ball carrier** (2.6), and the passing line remains (optional — recommend: keep it).
+- **Duration:** 600 ms default, ease-in-out.
+- **Cancel:** Esc or clicking empty pitch during the flow cancels it (no line, no ball move).
+- **Undo:** a completed pass pushes **one** snapshot at the end (ball position + carrier + line).
+- **Replay:** clicking **▶ Pass** again with the same source/target replays.
+- **Reduced motion:** the ball teleports to target and the line is drawn instantly (still one snapshot).
+
+**Implementation approach**
+- New `state.ui.passMode = { active, source, target }`.
+- Click handling in `onDown` checks pass mode before other hits.
+- A dedicated animation driving the ball along a Bezier curve (t from 0→1 over duration), writing `state.ball.x/y` per frame.
+- On t=1, snap + set carrier + pushSnap.
+- If a passing line already exists between source and target, use its curve control point; otherwise compute the default auto-curve (like `makeLine`).
+
+**Edge cases**
+- Source = target: no-op.
+- Target beyond pitch bounds: clamped.
+- Pass interrupted by a phase switch: cancel and restore ball to its pre-pass position.
+- Pass during other animations: retarget cleanly.
+
+**Acceptance criteria**
+- Ball path is visibly curved (not straight).
+- Line is drawn progressively during the pass.
+- Carrier updates after arrival.
+- Only one snapshot in undo after the pass.
+
+---
+
+### 3.3 Pressing trigger playback
+
+**Goal:** Pressing triggers animate to show urgency; passing lines pulse on hover.
+
+**Detailed behaviour**
+- While the **Pressing Trigger** tool is active, all existing pressing triggers get a **marching ants** dash animation (dash offset moving slowly, ~1.5 s per loop).
+- Hovering any pressing trigger (when the tool is *not* active) shows a subtle **pulse** (opacity 0.7 ↔ 1.0 over 1.2 s) on that line only.
+- Hovering a passing line shows a **travel light**: a small bright dot moving along the curve from P0 → P2 over ~800 ms, on a loop, for that line only.
+- Under **reduced motion**: no dash animation, no travel light (static lines).
+- Line hover is tracked by the same `state.ui.hover` as Group 1.3.
+
+**Implementation approach**
+- Renderer applies `ctx.setLineDash` with a time-based `lineDashOffset` when the tool is active.
+- Per-frame time comes from the RAF loop (already running when tools are active — also start it while any hovered line exists).
+- Travel light uses a dot drawn at parametric `t` along the quadratic Bezier.
+- Hover state from Group 1.3 provides which line is hovered.
+
+**Edge cases**
+- Many overlapping lines hovered at once: only the closest (topmost) animates.
+- Tool toggled off mid-animation: animation stops cleanly.
+- Reduced motion: play buttons still exist; states switch instantly.
+
+**Acceptance criteria**
+- Marching ants only during tool mode.
+- Travel light only on the hovered line.
+- Zero CPU when idle.
+- All Group 1/2 interactions unaffected.
+
+---
+
+### 3.4 Pitch lighting (subtle ambience)
+
+**Goal:** Remove the "static screenshot" feel with a very subtle living-pitch effect.
+
+**Detailed behaviour**
+- Two optional ambient effects, both **off by default** and toggled by a new setting in the View group:
+  - **Grass shimmer:** an extremely subtle (~3% opacity) slow-moving noise/sine overlay across the pitch. Period ~14 s.
+  - **Sun sweep:** a very slow diagonal light band (~6% opacity) that drifts across the pitch once every ~22 s.
+- **Both** are nearly imperceptible; the intent is "not dead still".
+- Both respect reduced motion (disabled entirely).
+- They never block interaction and never affect visuals of tokens/lines.
+- Persisted? No (pure ambience).
+
+**Implementation approach**
+- A lightweight overlay draw step in `render()` that uses `performance.now()` to compute offset.
+- The RAF loop runs continuously **only when** ambience is enabled (via the toggle), otherwise idle as today.
+- Toggle is a small button (e.g. `Ambience`) in the View group.
+
+**Edge cases**
+- Ambience + reduced motion: button disabled with a tooltip.
+- Ambience + hiding pitch? Not applicable.
+- Saving with ambience on: allowed, but the toggle state is not persisted (or persisted as a preference — recommend: not persisted).
+
+**Acceptance criteria**
+- Ambience is subtle (no complaints about distraction).
+- Off by default.
+- No CPU impact when off.
+- Reduced motion disables both effects.
+
+---
+
+### 3.5 Phase "breathing" mode
+
+**Goal:** A gentle oscillation around the current morph so a shape feels alive (useful for a looping "tactical GIF").
+
+**Detailed behaviour**
+- A new toggle in the View group: **Breathe**.
+- When on for a team, the morph value oscillates **±10%** around the current value, over ~3.6 s per full cycle, ease-in-out.
+- If the current morph value is 0 or 100, breathing clamps at the boundary (oscillates into the valid range).
+- If the team's phase is BASE or TRANS, breathing is disabled (nothing to interpolate).
+- Turning it off snaps morph back to the set value (from where the breath started) — or stays at the current oscillated value. Recommend: snap back to the original set value so edits stay predictable.
+- Not persisted.
+- Reduced motion: disabled.
+
+**Implementation approach**
+- `state.ui.breathe = { home: { on, baseMorph, phaseOffset }, away: ... }`.
+- RAF loop computes the current morph as `baseMorph + 10 * sin(2π * t / 3600)`.
+- Phase button clicks / slider drags cancel breathing for that team.
+
+**Edge cases**
+- Breathe + playback: playback wins (stops breathe).
+- Breathe while a phase switch tween is running: pause breathing until the tween completes.
+- Save/load: breathing is reset (off).
+
+**Acceptance criteria**
+- Morph oscillation is smooth.
+- Doesn't fight manual morph edits.
+- Off by default.
+- Not persisted.
+
+---
+
+### 3.6 Cross-cutting rules for Group 3
+
+- All simulation features are **demonstration tools** — they never permanently modify the underlying data except where explicitly stated (pass moves the ball and pushes a snapshot).
+- Undo/redo covers pass snapshots only; playback/breathe/ambience are transient.
+- Save/load is unaffected by transient animations.
+- Reduced motion is respected everywhere.
+
+### 3.7 Implementation order (recommended)
+
+1. **Morph auto-interpolate (3.1)** — reuses Group 1.1 tween; trivial once 1.1 exists.
+2. **Pressing trigger playback (3.3)** — small visual addition.
+3. **Phase breathing (3.5)** — small, self-contained loop.
+4. **Pitch ambience (3.4)** — last among the small items.
+5. **Ball carrier + pass animation (3.2)** — heaviest; depends on 2.6.
+
+### 3.8 Testing checklist (Group 3)
+
+- [ ] Phase clicks always animate when shapes differ.
+- [ ] Pass animation: correct arc, correct final ball, carrier updates.
+- [ ] Pass cancelled mid-flight restores pre-pass ball position.
+- [ ] Marching ants only during tool mode.
+- [ ] Travel light only on the hovered passing line.
+- [ ] Ambience is off by default and off under reduced motion.
+- [ ] Breathe cancels cleanly on morph edit.
+- [ ] Undo covers pass snapshot only.
+- [ ] All Group 1 & 2 features still work.
+
+---
+
+## 4. Group 4 — Feedback & Onboarding
+
+**Theme:** Make the app feel polished and self-explanatory.
+**Net new UI:** Toasts (bottom-right), a dismissable first-run card, keyboard shortcuts, live status readout, tooltips. No new panels.
+
+### 4.1 Toast notifications
+
+**Goal:** Replace blocking modals with non-blocking slide-in toasts.
+
+**Detailed behaviour**
+- **Toasts** slide in from the bottom-right, stack vertically, auto-dismiss after ~2.6 s (unless hovering them — then hold).
+- **Kinds:**
+  - `info` (blue border): "Formation applied: 4-3-3"
+  - `success` (green): "Saved to browser storage"
+  - `warning` (amber): "Using BASE fallback for OOP"
+  - `error` (red): "Could not read '4-4-4' — outfielders = 12, expected 10"
+- **Replace modal usage:**
+  - Save → success toast.
+  - Load → success toast (or warning if nothing to load).
+  - Invalid formation → error toast (no modal).
+  - Reset All → shows a confirmation **inline** in the settings bar (not a toast) since it's destructive.
+- Toast can be **dismissed** by clicking (X) or auto after timer.
+- Maximum 3 visible toasts (oldest fades out if more queue up).
+- **Reduced motion:** no slide; simple fade or instant.
+- **Persisted:** no.
+
+**Implementation approach**
+- A `.toast-stack` container in the bottom-right of the app.
+- `showToast({ kind, title, body })` helper that builds, appends, and schedules removal.
+- Replace existing `showModal(...)` calls (they're limited to save/load/invalid) with `showToast(...)`.
+- The existing modal element remains only for the "confirm reset" fallback (or is replaced with inline confirmation in the settings bar — see 4.7 optional).
+
+**Edge cases**
+- Many toasts in quick succession: queue capped at 3.
+- Toasting while a modal is open (shouldn't happen once modals are gone).
+- Long messages: wrap, capped at ~3 lines.
+- Dismissal is immediate (no fade when clicking X under reduced motion).
+
+**Acceptance criteria**
+- No blocking modals remain for save/load/validation.
+- Toasts auto-dismiss.
+- Hovering a toast pauses its timer.
+- Reduced motion removes slide.
+
+---
+
+### 4.2 Inline formation validation hint
+
+**Goal:** Show, live as you type, why a formation code is invalid — instead of waiting for Enter.
+
+**Detailed behaviour**
+- While a formation input is focused and its text is invalid:
+  - A small **helper line** appears directly below the input (absolutely positioned so it doesn't shift layout):
+    - `"4-4-4 → 12 outfielders, needs 10"`
+    - `"abc → not a formation code"`
+    - `"4-3 → 7 outfielders, needs 10"`
+  - Helper colour: red-ish (#f85149).
+- When the text becomes valid, the helper line disappears and the input border flashes green briefly (150 ms).
+- When the input is empty, no helper (empty is a valid "unset").
+- **Enter** still commits (unchanged); **Esc** still reverts.
+- Helper line also updates while the datalist picker is open (on `input` event).
+- Helper is **always visible**, not hover-only.
+
+**Implementation approach**
+- Each `.formation-combo` gets a positioned `<div class="form-hint">` sibling (or a single shared absolutely-positioned hint below the active input).
+- `input` event handler computes the reason string and updates the hint.
+- Reuses the existing `parseFormationCode` + a small `describeError(str)` helper that returns the human reason.
+- Border flash via a temporary CSS class + `setTimeout`.
+
+**Edge cases**
+- Hint under a formation input that is inside the phase bar near the edge: clamp so it stays on-screen.
+- Rapid typing: debounce not needed (instant compute is cheap).
+- Multiple inputs open at once: only the focused input shows a hint.
+- Reduced motion: no border flash (instant green border that fades out after 150 ms — or just instant without flash).
+
+**Acceptance criteria**
+- Reason is accurate for common invalid inputs (sum ≠ 10, non-numeric, wrong segment count).
+- No layout shift when the hint appears.
+- Valid input clears the hint immediately.
+
+---
+
+### 4.3 Live status readout
+
+**Goal:** Turn the static hint line into a real-time summary of the current state.
+
+**Detailed behaviour**
+- The footer status text updates on every relevant change to display a concise **live description**, e.g.:
+  - `Home BASE 4-3-3 · Away BASE 4-4-2 · 22 players · ball on Away ST · 3 drawings`
+  - `Home IP 2-3-5 · Away OOP 4-4-2 · 22 players · ball free · 0 drawings`
+  - `Home BASE 4-3-3 (IP fallback) · Away —`
+- When a **tool** is active: `Passing Line tool active — drag to draw · Esc cancels`.
+- When **hovering** a token/handle: append `· hovering Home CB` (optional, small).
+- When **selection** is active: `· 3 selected` (Group 2).
+- When **morph playback** is active: `· Home morph playing`.
+- **Default idle:** if nothing is set (both teams empty), shows a short hint: `Choose a formation to begin · drag to reposition`.
+- Readout uses `textContent` updates (no HTML injection) for safety.
+
+**Implementation approach**
+- A single `updateStatus()` function called at the end of `render()` (or a debounced call).
+- Composes the string from `state`.
+- Uses the existing `#statusText` element.
+- Keeps the message under ~140 characters by truncating optional parts (e.g. dropping ball/drawings when hovering info is present).
+
+**Edge cases**
+- Very long formation codes: truncated in readout (e.g. first 24 chars).
+- Empty state: shows the hint, not "0 players".
+- Readout during a tween: shows the *target* phase (not intermediate).
+- Reduced motion: readout updates identically (it's not an animation).
+
+**Acceptance criteria**
+- Readout always matches current state within one frame.
+- No layout shift when the readout grows/shrinks (single-line, ellipsis if needed).
+- Hover/tool/selection/playback states all reflected.
+
+---
+
+### 4.4 Tooltips
+
+**Goal:** Every button explains itself on hover without cluttering the UI.
+
+**Detailed behaviour**
+- Every button and toggle has a `title` tooltip today; upgrade to a **styled custom tooltip** (small dark popup, ~500 ms delay) for:
+  - All header actions (Undo, Redo, Save, Load, Reset All)
+  - Phase buttons (BASE / IP / OOP / TRANS)
+  - Morph slider thumbs (shows current value and how to use)
+  - Vis toggles
+  - Mirror Phase / Reset Phase
+  - Zones / Defensive Line
+  - Matchup presets
+  - Draw tools
+  - Ball tools
+- Tooltip content is one line and defines **what** + **how** (e.g. "Mirror Phase — flip the current phase vertically (Y-axis)").
+- Keyboard accessible: focus also shows the tooltip.
+- Tooltips are **not** shown during drag or while a menu is open.
+- Reduced motion: no fade-in (instant).
+- Touch: no tooltips (long-press is not mapped).
+
+**Implementation approach**
+- A single absolutely-positioned tooltip element.
+- On `mouseenter` / `focus` for elements with `data-tip`, position near element (flip if off-screen) and show after 500 ms.
+- On `mouseleave` / `blur`, hide.
+- Remove reliance on native `title` (or keep `title` as a fallback for accessibility but suppress the native tooltip via empty `title` after first custom display — simpler: remove `title` and rely on the custom system).
+- `aria-label` remains for screen readers.
+
+**Edge cases**
+- Tooltip on a button near the right/bottom edge: flip.
+- Tooltip during drag: suppressed.
+- Tooltip inside a modal: not applicable (no modals post-4.1).
+- Reduced motion: instant show/hide (no fade).
+
+**Acceptance criteria**
+- Every interactive control has a custom tooltip with a clear description.
+- Keyboard focus shows the tooltip.
+- No tooltips overlap with toasts or modals.
+- Native browser tooltips do not double-show.
+
+---
+
+### 4.5 Keyboard shortcuts
+
+**Goal:** Power-user speed without changing mouse behaviour.
+
+**Detailed behaviour**
+| Key | Action |
+|---|---|
+| `U` or `Ctrl/Cmd + Z` | Undo |
+| `R` or `Ctrl/Cmd + Shift + Z` / `Ctrl/Cmd + Y` | Redo |
+| `S` or `Ctrl/Cmd + S` | Save |
+| `L` or `Ctrl/Cmd + O` | Load |
+| `1` | Home phase = BASE |
+| `2` | Home phase = IP |
+| `3` | Home phase = OOP |
+| `4` | Home phase = TRANS |
+| `Shift + 1..4` | Same but for Away |
+| `Space` | Play / pause morph playback for the currently hovered team (or both if none hovered) |
+| `C` | Center ball |
+| `H` | Hide / show ball |
+| `Z` | Toggle Zones |
+| `D` | Toggle Defensive Line |
+| `M` | Mirror current phase (both teams) |
+| `Alt + F` | Focus the first formation input (Home BASE) |
+| `Esc` | Cancel tool / close menu / revert input / clear selection |
+| `?` | Show a shortcut cheat sheet overlay (lightweight modal with a close button) |
+
+- Shortcuts are **disabled** while a text input is focused (except Esc and Enter, which the input handles).
+- Shortcuts respect `Ctrl/Cmd` conventions for save/load/undo/redo.
+- `?` opens a **cheat sheet** (read-only list of shortcuts), dismissible by any key or click.
+- Shortcuts are **not** persisted (always active).
+- Reduced motion: cheat sheet opens instantly.
+
+**Implementation approach**
+- A single `keydown` listener on `window`.
+- Early return if `document.activeElement` is an input/textarea (except Esc/Enter handling that's delegated to the input itself).
+- Map keys to the existing button click handlers (call the same functions).
+- Cheat sheet is a small modal-like overlay (reusing the existing `.modal-backdrop` pattern, but a new element so the existing modal is not needed).
+
+**Edge cases**
+- `S` while a formation input is focused: types "s" (no save). The check handles this.
+- `Space` while a button has focus: should still prevent scroll and trigger playback (preventDefault on Space when target is not an input).
+- Rapid undo (`U` held): repeats via key repeat (acceptable; each repeat pushes a step).
+- Ctrl+S in some browsers triggers "save page": preventDefault.
+- Mac vs Windows modifier handling: `e.metaKey || e.ctrlKey`.
+
+**Acceptance criteria**
+- Every listed shortcut works.
+- No shortcut fires while typing in an input.
+- Cheat sheet shows all shortcuts and closes cleanly.
+- Undo/Redo/Save/Load shortcuts match their button behaviour exactly.
+
+---
+
+### 4.6 Quick-start overlay
+
+**Goal:** First-run guidance without permanently cluttering the UI.
+
+**Detailed behaviour**
+- On **first ever load** (no `localStorage` flag for onboarding), a **dismissable card** overlays the pitch (semi-transparent backdrop over the canvas only, or full-app — recommend full-app with a focus ring on the pitch):
+  - Title: **"Welcome to Tactical Pitch Pro"**
+  - 5 short bullet steps:
+    1. Pick a **Base** formation for each team.
+    2. Switch phases with **BASE / IP / OOP / TRANS**.
+    3. Drag players & ball; bend curved lines by their handles.
+    4. Use **Zones** and **Defensive Line** for reference.
+    5. Save your setup with **Save**.
+  - A single primary button: **Got it**.
+  - Link: **Show shortcuts (?)**
+- **Dismissal** sets a `localStorage` flag (`tacticalPitchPro_onboarded_v1 = true`).
+- **Reopening:** a "?" button in the header (or a small "?" icon in the app title bar) opens the same card again on demand.
+- **Never blocks** interactions until dismissed — the backdrop catches clicks; when dismissed, interaction resumes.
+- Reduced motion: no fade; card appears instantly.
+
+**Implementation approach**
+- A dedicated overlay element (not reusing `.modal-backdrop`, so the modal pattern can be removed or kept for other uses).
+- The `?` button lives in the header actions.
+- `localStorage` read in `init()` — if the flag is missing, show the overlay.
+- Dismiss button sets the flag and hides the overlay.
+
+**Edge cases**
+- localStorage disabled (private mode / disabled): onboarding shows every load — acceptable.
+- Overlay shown but user clicks the backdrop: dismiss (same as Got it).
+- Overlay shown while other modals are open: none can be open on first load.
+- Overlay dismissed via keyboard: Esc works.
+
+**Acceptance criteria**
+- Overlay appears only on first load (per browser).
+- `?` reopens it on demand.
+- No localStorage write until first dismissal.
+- Interactions resume immediately after dismissal.
+
+---
+
+### 4.7 Cross-cutting rules for Group 4
+
+- **No modal blocking** remains for save/load/validation (they become toasts).
+- Inline confirmation for Reset All is preferred over a modal:
+  - Clicking Reset All once shows "Click again to confirm reset" inline (a small warning state on the button + a toast "Press Reset All again to confirm" or an inline label).
+  - Clicking again within 3 s performs the reset.
+  - Otherwise, the confirmation state times out.
+- All keyboard shortcuts map to the **same** functions as their buttons.
+- Tooltips and toasts do not overlap; if a toast would overlap a tooltip, the tooltip is hidden (or the toast is nudged — recommend: toast stack bottom-right, tooltip near control, so they rarely collide).
+- Reduced motion: no slide, no fade, no border flash — but everything remains functional.
+
+### 4.8 Implementation order (recommended)
+
+1. **Live status readout (4.3)** — small, immediate feedback win.
+2. **Tooltips (4.4)** — small, improves discoverability.
+3. **Toast notifications (4.1)** — replaces modals; foundational for the rest.
+4. **Inline validation hint (4.2)** — depends on the toast foundation for invalid submission feedback (Enter still toasts too).
+5. **Keyboard shortcuts (4.5)** — small and self-contained.
+6. **Quick-start overlay (4.6)** — last; depends on the above being in place (so the guide describes real behaviour).
+
+### 4.9 Testing checklist (Group 4)
+
+- [ ] Save/Load no longer block with modals; toasts appear and auto-dismiss.
+- [ ] Invalid formation shows a live hint under the input and a toast on Enter.
+- [ ] Status readout updates for phase, tool, hover, selection, playback, draws.
+- [ ] Every button has a clear tooltip on hover and focus.
+- [ ] All listed shortcuts work; none fire while typing.
+- [ ] `?` cheat sheet opens and closes cleanly.
+- [ ] Quick-start shows on first load only; `?` reopens it.
+- [ ] Reset All requires inline confirmation.
+- [ ] Reduced motion removes slide/fade/flash.
+- [ ] All Group 1, 2, 3 behaviours still pass.
+
+---
+
+## 5. Group 5 — Tactical Detail
+
+**Theme:** Add coaching-grade readability and depth for power users.
+**Net new UI:** Role badge dots inside tokens, a small floating mini-pitch in the corner, a segmented control for zone overlays, a draggable defensive-line handle with a block-height label. No new panels.
+
+### 5.1 Role badges
+
+**Goal:** Make player roles readable at a glance before the text label is legible.
+
+**Detailed behaviour**
+- Each role label gets a **small coloured dot prefix** (2–3 px radius) using a consistent scheme:
+  - `GK` → yellow (#f2cc60)
+  - `LB/RB/LWB/RWB` (defenders, wide) → blue (#79c0ff)
+  - `CB` → teal (#56d4dd)
+  - `CDM` → deep blue (#5a9bd4)
+  - `CM/LM/RM/CAM/LAM/RAM/AM` → green (#7ec99a)
+  - `ST/LW/RW` → red (#ff7b72)
+  - Any unrecognised role → grey.
+- Optional toggle in View: **Role badges** (on by default — cheap and unobtrusive).
+- Badges do not increase the token size (drawn inside the existing circle).
+- Badges are never persisted (pure rendering).
+- Text label remains centred after accounting for the dot (shift text by +2px to the right, or place the dot in the upper-left corner of the token — recommend: **upper-left corner dot** to keep label centring clean).
+
+**Implementation approach**
+- A colour lookup map `ROLE_COLOURS`.
+- In `drawPlayer`, after drawing the body and before the label, draw a small circle at `(cx - 7, cy - 8)` (upper-left) for the badge.
+- Toggle button in View group.
+- Respects reduced motion trivially (static).
+
+**Edge cases**
+- Long role labels (e.g. `CDM` = 3 letters) — badge does not overlap label.
+- Role "?" or unknown → grey badge (or hidden if unknown; recommend: grey).
+- Very small tokens (none currently): badge scales with token radius.
+
+**Acceptance criteria**
+- Roles are identifiable by badge colour at a glance.
+- Toggle hides badges without affecting tokens.
+- No persisted data change.
+
+---
+
+### 5.2 Passing lane preview
+
+**Goal:** Quickly see viable passing options from a player without drawing a line manually.
+
+**Detailed behaviour**
+- **Hold `L`** while hovering a player → faint lines (dashed, 30% opacity, blue) render from that player to the **nearest 4 teammates within a cone** in front of them (within ~35° of the direction toward the opponent's goal, or within 30% of the pitch radius — pick one; recommend cone-based toward opponent goal).
+- **Click** one of the preview lines while holding `L` → converts it into a **real passing line** (a curved arrow with default bend). This is undoable.
+- **Release `L`** → preview disappears; no accidental lines.
+- **Hold `L` on a non-player** → no preview.
+- Works in any phase and for either team.
+- Reduced motion: preview lines are drawn instantly (they're not animated).
+
+**Implementation approach**
+- Track `L` keydown/keyup; when `L` is down, set `state.ui.laneSource = hovered player`.
+- In render, compute candidate targets (same-team players within the cone and within a distance limit), draw faint dashed lines.
+- In `onDown`, if `L` is held and a candidate target is under the pointer, create a passing line from source to target and `pushSnap()`.
+- The cone direction: toward the opponent's goal (away from own goal). For Home that's +x; for Away that's −x.
+
+**Edge cases**
+- Fewer than 4 candidates: just draw those available.
+- Candidate behind the player (outside the cone): excluded by default; if you want to include all, use a wider criterion — recommend: keep the cone for meaningful options, but also include any teammate within 15% of the source regardless of direction (short passes).
+- Pressing L while typing in an input: inputs own the key; L does nothing. (Same guard as 4.5.)
+- L held while a phase switch tween is running: preview uses current visual positions (they're tweening) — since preview is on the *source*, and the source's neighbours are also moving, use data positions for the preview (avoid flicker), not visual.
+- Preview lines must not count as real drawings (not counted in the readout, not saved, not undoable).
+- If a real line already exists from source to a target, don't draw a duplicate preview for that target.
+
+**Acceptance criteria**
+- Preview appears only while `L` is held.
+- Clicking a preview creates exactly one real line.
+- No stray lines when L is released without a click.
+- Readout doesn't count preview lines.
+
+---
+
+### 5.3 Mini radar / overview
+
+**Goal:** A small floating top-down overview that keeps orientation clear (useful with a large pitch and on small screens).
+
+**Detailed behaviour**
+- A **mini-pitch** floats in the **top-right corner of the pitch canvas**, ~120×78 px, with a semi-transparent dark background and a thin border.
+- Draws:
+  - Pitch outline, halfway line, centre circle (simple).
+  - Home players as small green dots (their colours per phase).
+  - Away players as small orange dots.
+  - The ball as a small yellow dot.
+  - The current viewport (if the canvas ever zooms — currently never, so skip this).
+  - The active selection (if any) as accent rings.
+  - The ball trail (faint).
+- **Click on the radar** → no action currently (the pitch is always fully visible). If zoom is ever added (not now), click would recenter.
+- **Toggle** in the View group: **Mini-map** (on by default).
+- Mini-map does not intercept pointer events (pointer-events: none) so dragging still works on the pitch underneath.
+- Updates every render frame.
+- Reduced motion: radar is static (no trail animation).
+
+**Implementation approach**
+- A small secondary `<canvas>` overlaid in the corner (positioned absolutely inside `.canvas-wrapper`).
+- A `drawMiniMap()` function called from `render()` (draw only when toggled on).
+- Uses the same coordinate mapping but scaled down.
+- `pointer-events: none` so it never blocks.
+- Toggle via the same View group.
+
+**Edge cases**
+- Very small screens: shrink or auto-hide the radar below a width threshold (e.g. hide below 700px app width).
+- Team hidden: radar mirrors that (hidden team not drawn).
+- Fade/tween animations: radar should show *data* positions (not mid-tween visual positions) to avoid jitter — or use visual positions with a slight smoothing; recommend: use visual positions (consistent with what's on the main pitch).
+- Radar during reduced motion: no animation implications.
+
+**Acceptance criteria**
+- Radar is legible at a glance and never blocks clicks.
+- Toggle works; off removes the extra render work.
+- Radar matches main pitch state (teams, phases, ball, selection).
+
+---
+
+### 5.4 Pitch mirror & rotate (camera flip)
+
+**Goal:** View the pitch from the opponent's perspective for presentations.
+
+**Detailed behaviour**
+- A **Flip** button in the View group (or a small camera icon).
+- Clicking **Flip**:
+  - Mirrors the entire view horizontally (a camera flip): all x → 1 − x, including players, ball, drawings, pitch markings (the pitch is symmetric, but left/right labels swap).
+  - Role labels L/R also swap (LB ↔ RB, LW ↔ RW, LAM ↔ RAM, LM ↔ RM, LWB ↔ RWB).
+  - Home and Away "sides" effectively swap visually (Home now appears on the right).
+  - Formation inputs are **not** reversed (Base 4-3-3 still reads 4-3-3); only the canvas view flips.
+  - To avoid confusion, a small badge appears near the phase pill: **"Flipped view"**.
+- Flipping does **not** modify stored data — it is a **view transform**.
+- Clicking Flip again returns to the normal view.
+- **Persisted?** Yes — save/load preserves flipped view (a UI preference).
+- **Zoom and pan:** not in this group (kept simple).
+- **Also allow rotation**: a **Rotate** button cycles through 4 orientations (0°, 90°, 180°, 270°) so a portrait phone can view the pitch sideways — this is more complex; recommend **only horizontal flip** for this pass and consider rotate later.
+- Reduced motion: flip is instant (no animation).
+- **Animated flip** is nice but risky (pitch markings look strange mid-flip). Recommend instant flip.
+
+**Implementation approach**
+- `state.ui.flipped = false | true`.
+- Rendering functions wrap all `toCX` / `toCY` with a flip transform when flipped: `toCX(rx) = flipped ? FL + (1 - rx) * FW : FL + rx * FW`.
+- Role labels: when flipped, map via `ROLE_MIRROR` before drawing.
+- Ball and drawings follow the same flip.
+- Team colouring is unchanged (Home stays green, Away stays orange) — the badge on the pill makes it clear.
+- Save/load adds `flipped` field.
+
+**Edge cases**
+- Mirror Phase button (existing) flips *data* y-values; Flip button flips *view* x — they're independent operations, both remain.
+- While flipped, dragging still writes `rx` in *data* space (so dragging a token to the screen-right after flipping actually moves it in data-space left). This is correct behavior but may confuse; the "Flipped view" badge and consistent cursor behaviour help.
+- Formation codes with L/R roles: after a flip and a save, if the user later flips back, role labels revert; the stored `role` strings are not touched by the flip.
+- Handles and curve midpoints: their control points are in data space and follow the same flip in render.
+
+**Acceptance criteria**
+- Flipping is instantaneous.
+- Data is unchanged after flip/unflip.
+- Dragging while flipped writes correct data-space coordinates.
+- Save/load preserves the flipped state.
+- Pill shows "Flipped view" when active.
+
+---
+
+### 5.5 Zone overlays as a segmented control
+
+**Goal:** Replace the single Zones toggle with a clear choice of overlays.
+
+**Detailed behaviour**
+- The **Zones** button becomes a **segmented control** with **four overlays** (mutually exclusive, one active or none):
+  - **Off**
+  - **Thirds** (existing: defence/middle/attack thirds)
+  - **Half-spaces** (two vertical channels between the wide lanes and the centre: the classic "half-space" zones)
+  - **Final third** (highlight the attacking third only)
+  - **Build-up zone** (highlight the defensive third only)
+- Selecting an overlay switches immediately.
+- **Persisted** in save/load (UI preference).
+- Overlays are drawn with the same subtle style as the current Zones overlay.
+- Reduced motion: no change.
+- The Defensive Line toggle remains separate (it's a different kind of overlay).
+
+**Implementation approach**
+- Replace the single `zonesBtn` with a small 5-button segmented control (or a dropdown menu). Recommend: **segmented control with text** (`Off · ⅓ · ½-space · Final · Build-up`), styled like the phase-btns.
+- `state.ui.zoneOverlay = 'off' | 'thirds' | 'halfspaces' | 'final' | 'buildup'`.
+- `drawZones()` switches on `zoneOverlay`.
+- Save adds `zoneOverlay` field.
+
+**Edge cases**
+- Old saves with `zones: true`: migrate to `zoneOverlay: 'thirds'`. Old saves with `zones: false`: `'off'`.
+- Overlay selection while a tool is active: no conflict.
+- Overlays + flipped view: overlays follow the flip (e.g. "Final third" highlights the correct side visually).
+
+**Acceptance criteria**
+- All five options render distinct, meaningful overlays.
+- Migration from the old toggle works.
+- Saved/loaded correctly.
+
+---
+
+### 5.6 Draggable defensive line with block height label
+
+**Goal:** Make the defensive line an interactive concept, not just a static marker.
+
+**Detailed behaviour**
+- The **Defensive Line** overlay now has a **draggable handle** on the line (currently at x = 0.25 Home and x = 0.75 Away).
+- Dragging the handle:
+  - Moves the line horizontally within a sensible range (Home: 0.10–0.40; Away: 0.60–0.90) — the line marks the *block height*.
+  - While dragging, a small label near the handle shows the block height: **Low** (< 0.18 Home / > 0.82 Away), **Mid** (0.18–0.30 Home / 0.70–0.82 Away), **High** (> 0.30 Home / < 0.70 Away).
+  - The labels use the same red dashed style as the current overlay.
+- The **persisted** block height values live in `state.ui.defLineX = { home: 0.25, away: 0.75 }`.
+- **Optional**: snap the defensive line to the deepest defender's average x — a small toggle on the line handle ("Snap to defence"). When on, the line follows the deepest 3-4 defenders' average x automatically. This is genuinely useful and low effort — include.
+- Reduced motion: no change.
+
+**Implementation approach**
+- Defensive line drawing extended with a small circle handle at `(x, 0.5)` (midway vertically) for each side.
+- Hit-test handles similar to line handles; priority after drawing handles and tokens.
+- State: `state.ui.defLineX.home` / `away` (persisted).
+- Save adds `defLineX` object (defaults 0.25 / 0.75).
+- Snap-to-defence (optional): a computed x from `pos[phase]` for each team; if enabled, ignore `defLineX` and draw from computed.
+
+**Edge cases**
+- Dragging the line while the defensive overlay is off: handle is not visible → not draggable (must enable the overlay first).
+- Dragging the line during a phase switch: fine; the line is independent of phase positions (unless snap-to-defence, in which case it updates after the tween completes).
+- When snap-to-defence is on and a team is hidden: the line still shows but reflects that team's current *data* positions (not visual) — consistent.
+- Migration: old saves have no `defLineX` → default 0.25 / 0.75.
+
+**Acceptance criteria**
+- Handle is visible and draggable.
+- Block height label updates as the line moves.
+- Snap-to-defence works smoothly.
+- Persisted across save/load.
+- Old saves migrate cleanly.
+
+---
+
+### 5.7 Cross-cutting rules for Group 5
+
+- All Group 5 features are **optional** (toggles) except role badges (on by default) and the mini-map (on by default) — both trivially togglable off.
+- Persisted fields (additive, optional):
+  - `flipped` (boolean, default false)
+  - `zoneOverlay` (string, default 'off') — migrates from old `zones`
+  - `defLineX` (object `{home, away}`, defaults 0.25 / 0.75)
+  - `roleBadges` (boolean, default true)
+  - `miniMap` (boolean, default true)
+- Storage key bumps to `v8` with migration from `v7`.
+- Undo/redo: Group 5 interactions are mostly UI preferences (not undoable) except none currently. If Pass is called — no. Keep it simple: no Group 5 UI preferences in undo.
+- Reduced motion: no animations introduced by Group 5 except the (optional) flip animation which is instant anyway.
+
+### 5.8 Implementation order (recommended)
+
+1. **Role badges (5.1)** — small, self-contained, high readability win.
+2. **Zone overlays segmented control (5.5)** — replaces a single toggle; needed before 5.6 makes sense visually.
+3. **Draggable defensive line (5.6)** — depends on 5.5 for the overlay UI.
+4. **Mini radar (5.3)** — self-contained.
+5. **Pitch flip (5.4)** — touches the render pipeline widely (do after major render-layer changes have stabilised).
+6. **Passing lane preview (5.2)** — last; relies on stable hover, key handling, and line geometry.
+
+### 5.9 Testing checklist (Group 5)
+
+- [ ] Role badges are correct for every role label, and the toggle works.
+- [ ] Zone overlay options each render distinct shading; migration from old `zones` works.
+- [ ] Defensive-line handle drags within bounds and shows correct height label.
+- [ ] Snap-to-defence updates the line as players move.
+- [ ] Mini-map matches the main pitch; toggle removes it; pointer never blocked by it.
+- [ ] Flip view leaves data unchanged; dragging while flipped writes correct data; role labels swap visually; save/load preserves flipped state.
+- [ ] Passing lane preview only shows while `L` is held; a click creates a real line; no stray lines.
+- [ ] Old saves (v6/v7) load and migrate cleanly to v8.
+- [ ] All previous groups still pass.
+
+---
+
+## 6. Cross-group summary: UI surface changes
+
+| Group | New UI elements |
+|---|---|
+| 1 | ▶/⏸ play button per morph slider |
+| 2 | Context menu (right-click), snap guide lines (transient), line endpoint handles (hover/selection), selection rings, ball-carrier ring |
+| 3 | ▶ Pass button in Draw group, Ambience toggle, Breathe toggle, marching-ants dash (transient), travel-light (transient) |
+| 4 | Toast stack, inline formation hint, live status readout (replaces static hint), custom tooltip layer, quick-start overlay, `?` cheat-sheet button, `?` shortcut help |
+| 5 | Role badge dots, zone overlay segmented control (replaces Zones toggle), mini-map canvas, Flip view button, defensive-line handle + block-height label |
+
+## 7. Cross-group summary: persisted state additions
+
+| Group | Persisted fields (all additive, optional) |
+|---|---|
+| 1 | none |
+| 2 | per-line `endStyle`, per-team `carrier` |
+| 3 | none (transient) |
+| 4 | `tacticalPitchPro_onboarded_v1` in localStorage (independent of main state) |
+| 5 | `flipped`, `zoneOverlay`, `defLineX{home, away}`, `roleBadges`, `miniMap` |
+
+Storage key evolution: `v6` (current) → `v7` (Group 2) → `v8` (Group 5). Group 3 & 4 add no persisted shape changes to the main state payload.
+
+## 8. Cross-group summary: existing features never broken
+
+For every group, the following must remain intact and pass regression:
+- Dragging individual players and the ball.
+- Drawing and bending pressing/passing lines.
+- Four phases per team with independent typed inputs (BASE / IP / OOP / TRANS).
+- Morph slider interpolation.
+- Matchup presets, Mirror Phase, Reset Phase, Reset All.
+- Team visibility, ball hide / center.
+- Undo / redo and Save / load.
+- View overlays (zones / defensive line) and their behaviour.
+- Viewport-locked layout with pitch auto-scaling.
+- Reduced-motion and on-screen error reporter.
+
+## 9. Suggested overall rollout order
+
+If all groups are built, do them in order:
+
+1. **Group 1** — motion foundation (needed by 3.1 anyway).
+2. **Group 2** — direct manipulation (new editing primitives that later groups reuse).
+3. **Group 3** — live simulation (uses Group 1 & 2 primitives).
+4. **Group 4** — feedback & onboarding (feels best when the app is already animated and interactive).
+5. **Group 5** — tactical depth (nice-to-have visual and coaching additions layered on top).
+
+Each group is independently shippable and testable, so if you want to stop after any group, the app is coherent.
+
+## 10. Risks & mitigations
+
+| Risk | Mitigation |
+|---|---|
+| Animation loop introduces idle CPU | RAF stops when nothing is animating; ambience and breathing are opt-in toggles. |
+| Motion + drag feel noisy | Keep durations short (≤ 400 ms), spring lag subtle; both can be disabled via reduced motion. |
+| New persisted fields break old saves | Version key bumps with migration defaults; all new fields optional. |
+| Flipped view confuses dragging | Clear "Flipped view" badge; drag writes data-space coordinates consistently; unflip is one click. |
+| Pass animation interferes with undo | One snapshot pushed at the end; cancel restores pre-pass state. |
+| Keyboard shortcuts conflict with typing | Shortcuts are disabled whenever an input is focused. |
+| Toast spam replaces modal noise with new noise | Cap 3 visible toasts, auto-dismiss, hover-to-hold. |
+| Context menu breaks expected browser behaviour | Only on the canvas; Esc closes; matches OS conventions for other elements. |
+| Mini-map obscures pitch | Small, corner, pointer-events: none, auto-hides on small screens, toggleable. |
+
+---
