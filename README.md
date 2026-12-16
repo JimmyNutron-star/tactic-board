@@ -1,26 +1,25 @@
 Overview
-Tactical Pitch Pro is a single-file, browser-based football tactics board. It lets you build, view, and compare team shapes across four tactical phases — BASE, IP (In Possession), OOP (Out of Possession), and TRANS (Transition) — for both Home and Away teams, with free positioning of every player, curved pressing/passing arrows, pitch overlays, and full undo/redo plus local save/load.
+Tactical Pitch Pro is a browser-based football tactics board. It lets you build, view, and compare team shapes across four tactical phases — BASE, IP (In Possession), OOP (Out of Possession), and TRANS (Transition) — for both Home and Away teams, with free positioning of every player, curved pressing/passing arrows, pitch overlays, and full undo/redo plus local save/load.
 
-No build step, no dependencies, no server: it runs from a single .html file opened in any modern browser.
+No build step or external dependencies are required. Open `index.html` directly in a modern browser or serve the folder with any static web server.
 
 Quick start
-Save the HTML file (e.g. tactical-pitch-pro.html).
+Keep `index.html`, `styles.css`, and `app.js` together.
 
-Double-click to open in Chrome, Edge, Firefox, or Safari.
+Double-click `index.html` to open it in Chrome, Edge, Firefox, or Safari, or serve the folder with a static server.
 
 The pitch appears immediately; the app fits the viewport with no scrolling.
 
 Type a formation code (e.g. 4-3-3, 3-2-5) into a team's BASE field to populate the pitch.
 
 File structure
-The project is a single self-contained HTML file:
+The project uses one HTML entry point and external presentation/application assets:
 
 text
-tactical-pitch-pro.html
-├── <style>      — All CSS (design tokens, layout, components)
-├── HTML         — Header, phase row, canvas, formation bar, settings bar, modal
-├── <script 1>   — On-screen error reporter (window.onerror → status bar)
-└── <script 2>   — All application logic (IIFE, strict mode)
+tactic-board/
+├── index.html   — Semantic UI markup and asset references
+├── styles.css   — Design tokens, layout, components, responsive styles
+└── app.js       — Error reporting and all application logic (IIFE, strict mode)
 Feature list
 Phases & formations
 Four independent phases per team: BASE, IP, OOP, TRANS.
