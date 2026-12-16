@@ -16,6 +16,16 @@
     </div>
     <div class="header-actions">
       <button class="btn" id="helpBtn" data-tip="Quick start — reopen the welcome and shortcut guide">?</button>
+      <span class="scoreboard" id="scoreboard">HOME 0 – 0 AWAY</span>
+      <span class="turn-badge" id="turnBadge">TURN 1 · HOME · 4/4 AP</span>
+      <button class="btn end-turn-btn" id="endTurnBtn">End Turn</button>
+      <button class="btn" id="modeToggleBtn">2P Pass &amp; Play</button>
+      <select class="match-length-select" id="matchLength" aria-label="Match length">
+        <option value="10">10 turns/side</option>
+        <option value="20">20 turns/side</option>
+        <option value="0">No turn limit</option>
+      </select>
+      <button class="btn" id="newMatchBtn" hidden>Rematch</button>
       <button class="btn" id="undoBtn" title="Undo">↶ Undo</button>
       <button class="btn" id="redoBtn" title="Redo">↷ Redo</button>
       <button class="btn primary" id="saveBtn" title="Save to browser storage">💾 Save</button>
@@ -159,8 +169,10 @@
     <span class="settings-label">Ball</span>
     <button class="btn" id="centerBallBtn">⚽ Center</button>
     <button class="btn warn" id="removeBallBtn">✕ Hide</button>
+    <button class="btn primary" id="shootBtn">Shoot · 1 AP</button>
   </div>
 
+  <div class="turn-log" id="turnLog" aria-live="polite"></div>
   <div class="status-text" id="statusText">Pick a phase per team (BASE / IP / OOP / TRANS) · Set formations independently · Drag players, ball, or line handles</div>
 </div>
 
@@ -183,23 +195,12 @@
       <li>Use Zones and Defensive Line for reference.</li>
       <li>Save your setup with Save.</li>
     </ol>
-    <div class="modal-actions">
+    <div class="quick-actions">
       <button class="btn" id="shortcutHelpBtn">Show shortcuts</button>
       <button class="btn primary" id="quickGotIt">Got it</button>
     </div>
   </div>
 </div>
-
-<div class="modal-backdrop" id="modal">
-  <div class="modal">
-    <h3 id="modalTitle">Notice</h3>
-    <p id="modalBody">Message</p>
-    <div class="modal-actions"><button class="btn primary" id="modalOk">OK</button></div>
-  </div>
-</div>
-
-
-
 
 </body>
 </html>
